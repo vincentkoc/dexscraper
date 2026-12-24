@@ -159,7 +159,7 @@ jobs:
 
       - name: Publish release from Release Drafter
         id: release_drafter
-        uses: release-drafter/release-drafter@v7
+        uses: release-drafter/release-drafter@v8
         with:
           publish: true
           tag: ${{ needs.build.outputs.release_tag }}
