@@ -8,6 +8,11 @@ via setuptools_scm; per-release notes are also on the
 
 ## [Unreleased]
 
+### Fixed
+
+- Release publication uses the created draft's returned ID, so delayed GitHub
+  release listings do not interrupt a first-time publication.
+
 ## [2.0.0] - 2026-12-29
 
 ### Added

@@ -100,23 +100,42 @@ def github_release(
 
     matches = matching_releases()
     if not matches:
-        gh(
-            "release",
-            "create",
-            tag,
-            "--verify-tag",
-            "--target",
-            commit,
-            "--draft",
-            "--title",
-            f"DexScraper {tag}",
-            "--notes-file",
-            "release-notes.md",
+        # Preserve the existing-tag requirement; the API must not create a tag.
+        gh("api", f"repos/{repo}/git/ref/tags/{tag}")
+        release = json.loads(
+            gh(
+                "api",
+                "--method",
+                "POST",
+                f"repos/{repo}/releases",
+                "-f",
+                f"tag_name={tag}",
+                "-f",
+                f"target_commitish={commit}",
+                "-f",
+                f"name=DexScraper {tag}",
+                "-F",
+                "draft=true",
+                "-F",
+                f"prerelease={str(prerelease).lower()}",
+                "-F",
+                "body=@release-notes.md",
+            )
         )
-        matches = matching_releases()
-        if len(matches) != 1 or not matches[0]["draft"]:
-            raise ValueError("Created GitHub draft could not be verified")
-    release = matches[0]
+        # The list endpoint can lag creation. Use the authoritative response ID.
+        if (
+            type(release.get("id")) is not int
+            or release["id"] <= 0
+            or release.get("tag_name") != tag
+            or release.get("target_commitish") != commit
+            or release.get("draft") is not True
+            or release.get("prerelease") != prerelease
+            or (release.get("body") or "").strip() != notes
+            or release.get("assets") != []
+        ):
+            raise ValueError("Created GitHub draft response could not be verified")
+    else:
+        release = matches[0]
     remote = {asset["name"]: asset for asset in release["assets"]}
     if set(remote) - hashes.keys():
         raise ValueError("GitHub release contains unexpected assets")
