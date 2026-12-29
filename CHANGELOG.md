@@ -10,8 +10,8 @@ via setuptools_scm; per-release notes are also on the
 
 ### Fixed
 
-- Release publication uses the created draft's returned ID, so delayed GitHub
-  release listings do not interrupt a first-time publication.
+- Release publication uses the created draft's validated ID for uploads and
+  promotion, so delayed GitHub listings do not interrupt a first-time release.
 
 ## [2.0.0] - 2026-12-29
 
