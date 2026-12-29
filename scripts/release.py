@@ -11,6 +11,7 @@ import tarfile
 import time
 import tomllib
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import urlopen
 import zipfile
 
@@ -100,23 +101,48 @@ def github_release(
 
     matches = matching_releases()
     if not matches:
-        gh(
-            "release",
-            "create",
-            tag,
-            "--verify-tag",
-            "--target",
-            commit,
-            "--draft",
-            "--title",
-            f"DexScraper {tag}",
-            "--notes-file",
-            "release-notes.md",
+        # Preserve the existing-tag requirement; the API must not create a tag.
+        gh("api", f"repos/{repo}/git/ref/tags/{tag}")
+        release = json.loads(
+            gh(
+                "api",
+                "--method",
+                "POST",
+                f"repos/{repo}/releases",
+                "-f",
+                f"tag_name={tag}",
+                "-f",
+                f"target_commitish={commit}",
+                "-f",
+                f"name=DexScraper {tag}",
+                "-F",
+                "draft=true",
+                "-F",
+                f"prerelease={str(prerelease).lower()}",
+                "-F",
+                "body=@release-notes.md",
+            )
         )
-        matches = matching_releases()
-        if len(matches) != 1 or not matches[0]["draft"]:
-            raise ValueError("Created GitHub draft could not be verified")
-    release = matches[0]
+        # The list endpoint can lag creation. Use the authoritative response ID.
+        if (
+            type(release.get("id")) is not int
+            or release["id"] <= 0
+            or release.get("tag_name") != tag
+            or release.get("target_commitish") != commit
+            or release.get("draft") is not True
+            or release.get("prerelease") != prerelease
+            or (release.get("body") or "").strip() != notes
+            or release.get("assets") != []
+        ):
+            raise ValueError("Created GitHub draft response could not be verified")
+    else:
+        release = matches[0]
+    if type(release.get("id")) is not int or release["id"] <= 0:
+        raise ValueError("Invalid GitHub release ID")
+    release_path = f"repos/{repo}/releases/{release['id']}"
+    upload_url = f"https://uploads.github.com/{release_path}/assets"
+    if release.get("upload_url") != upload_url + "{?name,label}":
+        raise ValueError("Unexpected GitHub release upload URL")
     remote = {asset["name"]: asset for asset in release["assets"]}
     if set(remote) - hashes.keys():
         raise ValueError("GitHub release contains unexpected assets")
@@ -146,32 +172,58 @@ def github_release(
         print(f"GitHub release already matches: {release['html_url']}")
         return
     for name in missing:
-        gh("release", "upload", tag, str(directory / name))
+        gh(
+            "api",
+            "--method",
+            "POST",
+            upload_url + "?" + urlencode({"name": name}),
+            "-H",
+            "Content-Type: application/octet-stream",
+            "--input",
+            str(directory / name),
+        )
     # Re-read hashes before the final visibility change.
-    assets = json.loads(gh("api", f"repos/{repo}/releases/{release['id']}/assets"))
+    assets = json.loads(gh("api", f"{release_path}/assets"))
     if {asset["name"]: asset.get("digest") for asset in assets} != {
         name: f"sha256:{digest}" for name, digest in hashes.items()
     }:
         raise ValueError("Uploaded GitHub asset digests do not match")
     gh(
-        "release",
-        "edit",
-        tag,
-        "--notes-file",
-        "release-notes.md",
-        f"--prerelease={str(prerelease).lower()}",
+        "api",
+        "--method",
+        "PATCH",
+        release_path,
+        "-f",
+        f"tag_name={tag}",
+        "-F",
+        "body=@release-notes.md",
+        "-F",
+        f"prerelease={str(prerelease).lower()}",
     )
-    draft = json.loads(gh("api", f"repos/{repo}/releases/{release['id']}"))
+    draft = json.loads(gh("api", release_path))
     if (
-        not draft["draft"]
+        draft.get("id") != release["id"]
+        or draft.get("tag_name") != tag
+        or not draft["draft"]
         or draft["body"].strip() != notes
         or draft["prerelease"] != prerelease
     ):
         raise ValueError("Prepared GitHub draft notes or prerelease state differ")
-    gh("release", "edit", tag, "--draft=false")
-    published = json.loads(gh("api", f"repos/{repo}/releases/{release['id']}"))
+    gh(
+        "api",
+        "--method",
+        "PATCH",
+        release_path,
+        "-f",
+        f"tag_name={tag}",
+        "-F",
+        "draft=false",
+    )
+    published = json.loads(gh("api", release_path))
     if (
-        published["draft"]
+        published.get("id") != release["id"]
+        or published.get("tag_name") != tag
+        or published["draft"]
         or published["body"].strip() != notes
         or published["prerelease"] != prerelease
     ):

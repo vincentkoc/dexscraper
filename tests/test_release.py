@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import tarfile
 from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 import zipfile
 
 import pytest
@@ -115,42 +116,79 @@ def github_service(monkeypatch, tmp_path):
     hashes = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
     for name, data in files.items():
         (tmp_path / name).write_bytes(data)
-    state = {"release": None, "mutations": []}
+    state = {
+        "release": None,
+        "mutations": [],
+        "hide_in_list": False,
+        "list_calls": 0,
+        "create_changes": {},
+    }
+
+    def create_release():
+        assert state["release"] is None
+        state["release"] = {
+            "id": 7,
+            "tag_name": "v2.0.0",
+            "target_commitish": "a" * 40,
+            "upload_url": "https://uploads.github.com/repos/example/project/releases/7/assets{?name,label}",
+            "draft": True,
+            "assets": [],
+            "body": "Canonical release notes",
+            "prerelease": False,
+            "html_url": "https://github.com/example/project/releases/tag/v2.0.0",
+            **state["create_changes"],
+        }
+        return state["release"]
 
     def fake_gh(*args):
+        assert args[0] != "release", (
+            "Tag-based release commands reintroduce lookup races"
+        )
         if args[0] == "repo":
             return "example/project"
         if "--paginate" in args:
-            return json.dumps([[state["release"]] if state["release"] else []])
-        if args[0] == "api":
-            assert "/tags/" not in args[-1]
-            if args[-1].endswith("/assets"):
-                return json.dumps(state["release"]["assets"])
-            return json.dumps(state["release"])
-        state["mutations"].append(args)
-        if args[1] == "create":
-            assert state["release"] is None
-            state["release"] = {
-                "id": 7,
-                "tag_name": "v2.0.0",
-                "draft": True,
-                "assets": [],
-                "body": "Canonical release notes",
-                "prerelease": False,
-                "html_url": "https://github.com/example/project/releases/tag/v2.0.0",
-            }
-        elif args[1] == "upload":
-            name = Path(args[-1]).name
+            state["list_calls"] += 1
+            visible = state["release"] and not state["hide_in_list"]
+            return json.dumps([[state["release"]] if visible else []])
+        if args[:3] == ("api", "--method", "POST"):
+            state["mutations"].append(args)
+            if args[3] == "repos/example/project/releases":
+                assert "draft=true" in args and "body=@release-notes.md" in args
+                return json.dumps(create_release())
+            parsed = urlsplit(args[3])
+            assert parsed.scheme == "https" and parsed.netloc == "uploads.github.com"
+            assert parsed.path == "/repos/example/project/releases/7/assets"
+            name = parse_qs(parsed.query)["name"][0]
+            assert "Content-Type: application/octet-stream" in args
+            path = Path(args[args.index("--input") + 1])
+            assert path.name == name and path.read_bytes() == files[name]
             state["release"]["assets"].append(
                 {"id": name, "name": name, "digest": f"sha256:{hashes[name]}"}
             )
-        elif "--draft=false" in args:
-            state["release"]["draft"] = False
-        else:
-            assert args[1] == "edit" and "--notes-file" in args
-            state["release"]["body"] = "Canonical release notes"
-            state["release"]["prerelease"] = False
-        return ""
+            return json.dumps(state["release"]["assets"][-1])
+        if args[:3] == ("api", "--method", "PATCH"):
+            assert args[3] == "repos/example/project/releases/7"
+            assert "tag_name=v2.0.0" in args
+            state["mutations"].append(args)
+            if "draft=false" in args:
+                state["release"]["draft"] = False
+            else:
+                assert "body=@release-notes.md" in args
+                state["release"]["body"] = "Canonical release notes"
+                state["release"]["prerelease"] = False
+            return json.dumps(state["release"])
+        assert args[0] == "api"
+        if "/git/ref/tags/" in args[-1]:
+            assert state["release"] is None
+            return json.dumps({"ref": "refs/tags/v2.0.0"})
+        assert "/tags/" not in args[-1]
+        assert args[-1] in {
+            "repos/example/project/releases/7",
+            "repos/example/project/releases/7/assets",
+        }
+        if args[-1].endswith("/assets"):
+            return json.dumps(state["release"]["assets"])
+        return json.dumps(state["release"])
 
     monkeypatch.setattr(release, "gh", fake_gh)
     monkeypatch.setattr(
@@ -158,34 +196,79 @@ def github_service(monkeypatch, tmp_path):
         "check_output",
         lambda args: files[args[-1].rsplit("/", 1)[1]],
     )
+    state["create"] = create_release
     return state, fake_gh, hashes, tmp_path
 
 
-def test_github_first_draft_is_found_through_authenticated_list(github_service):
+@pytest.mark.parametrize("hide_in_list", [False, True])
+def test_github_created_draft_uses_response_even_if_listing_lags(
+    github_service, hide_in_list
+):
     state, _, hashes, directory = github_service
+    state["hide_in_list"] = hide_in_list
     release.github_release("v2.0.0", "a" * 40, directory, hashes)
     assert state["release"]["draft"] is False
     assert len(state["release"]["assets"]) == 2
-    assert state["mutations"][0][1] == "create"
-    assert state["mutations"][-1] == ("release", "edit", "v2.0.0", "--draft=false")
+    assert state["list_calls"] == 1
+    assert state["mutations"][0][:3] == ("api", "--method", "POST")
+    assert state["mutations"][-1] == (
+        "api",
+        "--method",
+        "PATCH",
+        "repos/example/project/releases/7",
+        "-f",
+        "tag_name=v2.0.0",
+        "-F",
+        "draft=false",
+    )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"id": 0},
+        {"id": "7"},
+        {"tag_name": "v1.1.0"},
+        {"target_commitish": "b" * 40},
+        {"draft": False},
+        {"body": "Different notes"},
+        {"prerelease": True},
+        {"assets": [{"name": "unexpected"}]},
+    ],
+)
+def test_github_invalid_create_response_stops_before_upload(github_service, changes):
+    state, _, hashes, directory = github_service
+    state["create_changes"] = changes
+    with pytest.raises(ValueError, match="draft response"):
+        release.github_release("v2.0.0", "a" * 40, directory, hashes)
+    assert len(state["mutations"]) == 1
 
 
 def test_github_partial_draft_preserves_assets_and_reconciles_notes(github_service):
-    state, fake_gh, hashes, directory = github_service
-    fake_gh("release", "create", "v2.0.0")
-    fake_gh("release", "upload", "v2.0.0", str(directory / "wheel"))
+    state, _, hashes, directory = github_service
+    state["create"]()
+    state["release"]["assets"] = [
+        {"id": "wheel", "name": "wheel", "digest": f"sha256:{hashes['wheel']}"}
+    ]
     state["release"]["body"] = "Stale draft notes"
     state["mutations"].clear()
     release.github_release("v2.0.0", "a" * 40, directory, hashes)
-    uploads = [args for args in state["mutations"] if args[1] == "upload"]
-    assert uploads == [("release", "upload", "v2.0.0", str(directory / "sdist"))]
+    uploads = [args for args in state["mutations"] if args[2] == "POST"]
+    assert len(uploads) == 1
+    assert (
+        uploads[0][3]
+        == "https://uploads.github.com/repos/example/project/releases/7/assets?name=sdist"
+    )
+    assert uploads[0][-2:] == ("--input", str(directory / "sdist"))
     assert state["release"]["body"] == "Canonical release notes"
 
 
 def test_github_mismatched_asset_stops_before_any_mutation(github_service):
-    state, fake_gh, hashes, directory = github_service
-    fake_gh("release", "create", "v2.0.0")
-    fake_gh("release", "upload", "v2.0.0", str(directory / "wheel"))
+    state, _, hashes, directory = github_service
+    state["create"]()
+    state["release"]["assets"] = [
+        {"id": "wheel", "name": "wheel", "digest": f"sha256:{hashes['wheel']}"}
+    ]
     state["mutations"].clear()
     with pytest.raises(ValueError, match="GitHub asset differs"):
         release.github_release(
@@ -213,3 +296,23 @@ def test_github_published_release_is_only_accepted_when_complete(
     else:
         release.github_release("v2.0.0", "a" * 40, directory, hashes)
     assert state["mutations"] == []
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://uploads.github.com/repos/example/project/releases/7/assets{?name,label}",
+        "https://uploads.github.com.evil.example/repos/example/project/releases/7/assets{?name,label}",
+        "https://uploads.github.com/repos/other/project/releases/7/assets{?name,label}",
+        "https://uploads.github.com/repos/example/project/releases/8/assets{?name,label}",
+        "https://uploads.github.com/repos/example/project/releases/7/assets?name=overridden",
+    ],
+)
+def test_github_rejects_untrusted_upload_url_before_credentials_are_sent(
+    github_service, url
+):
+    state, _, hashes, directory = github_service
+    state["create_changes"] = {"upload_url": url}
+    with pytest.raises(ValueError, match="upload URL"):
+        release.github_release("v2.0.0", "a" * 40, directory, hashes)
+    assert len(state["mutations"]) == 1
