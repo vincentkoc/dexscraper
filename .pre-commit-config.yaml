@@ -21,7 +21,7 @@ repos:
         args: [--py311-plus]
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.17.3
+    rev: v0.17.8
     hooks:
       - id: ruff-check
         args: [--fix, --show-fixes]
@@ -32,7 +32,7 @@ repos:
         exclude: "dexscraper/_version\\.py"
 
   - repo: https://github.com/pre-commit/mirrors-mypy
-    rev: v2.4.0
+    rev: v2.5.0
     hooks:
       - id: mypy
         args: [--config-file, pyproject.toml, dexscraper]
