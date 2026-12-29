@@ -175,9 +175,10 @@ Enterprise-grade defensive programming:
 - **Development Tools**: Complete development workflow with pre-commit hooks
 
 ### CI/CD Pipeline
-- **Multi-OS Testing**: Ubuntu, Windows, macOS
-- **Multi-Python**: Python 3.7-3.12 support
+- **Test runner**: Ubuntu
+- **Multi-Python**: Python 3.11–3.14 support
 - **Quality Gates**: Linting, type checking, security scanning
 - **Coverage**: Comprehensive test coverage reporting
-- **PyPI Publishing**: Automated releases via GitHub Actions
+- **PyPI Publishing**: Tag pushes run offline CI, validate distributions, then
+  publish to PyPI before promoting the GitHub release; see CONTRIBUTING.md
 - **Trusted Publishing**: Secure PyPI deployment without API tokens

@@ -8,6 +8,8 @@ via setuptools_scm; per-release notes are also on the
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-29
+
 ### Added
 
 - A `rich` extra (`pip install "dexscraper[rich]"`) for `--format rich`; the
@@ -28,6 +30,9 @@ via setuptools_scm; per-release notes are also on the
   end of life in October 2026.
 - Live WebSocket tests are opt-in via `DEXSCRAPER_LIVE=1`.
 - CI gates on `ruff check`, `ruff format --check` and `mypy`.
+- Releases run the same offline CI gates, validate installed distributions and
+  publish identical artifacts to PyPI before promoting the GitHub release.
+  Publication retries verify existing files instead of overwriting them.
 - Ruff is the only formatter/linter; legacy black, isort and flake8 config was
   removed and pre-commit pins match CI.
 - The README documents every CLI flag and notes that the unofficial
@@ -49,5 +54,6 @@ See the [v1.1.0 release](https://github.com/vincentkoc/dexscraper/releases/tag/v
 Earlier versions (1.0.2, 1.0.1, 1.0.0, 0.1.2, 0.1.1, 0.1.0) are described on
 the releases page.
 
-[Unreleased]: https://github.com/vincentkoc/dexscraper/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/vincentkoc/dexscraper/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/vincentkoc/dexscraper/compare/v1.1.0...v2.0.0
 [1.1.0]: https://github.com/vincentkoc/dexscraper/releases/tag/v1.1.0

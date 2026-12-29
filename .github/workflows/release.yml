@@ -1,242 +1,179 @@
----
-# yamllint disable rule:line-length
 name: Release
 
-'on':
+on:
   push:
-    tags:
-      - 'v*.*.*'
+    tags: ['v*.*.*']
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag to build/publish (for example: v0.1.3)'
+        description: 'Existing release tag (also select this tag as the workflow ref)'
         required: true
         type: string
 
 permissions:
-  contents: write
-  discussions: write
-  id-token: write
+  contents: read
+
+concurrency:
+  group: release-publication
+  cancel-in-progress: false
 
 jobs:
-  build:
-    name: Build Release Assets
+  source:
+    name: Verify release source
     runs-on: ubuntu-latest
     outputs:
-      package_version: ${{ steps.version.outputs.value }}
-      release_tag: ${{ steps.release_meta.outputs.tag }}
-
+      tag: ${{ steps.source.outputs.tag }}
+      commit: ${{ steps.source.outputs.commit }}
+      object: ${{ steps.source.outputs.object }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || github.ref }}
-
-      - name: Resolve release tag
-        id: release_meta
+          ref: ${{ github.sha }}
+      - name: Bind workflow and source to the same immutable tag
+        id: source
         env:
           INPUT_TAG: ${{ inputs.tag_name }}
         run: |
           set -euo pipefail
-          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
-          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
-            echo "❌ Invalid tag format. Expected: v1.2.3 (or prerelease like v1.2.3-rc1)"
-            exit 1
-          fi
-          echo "✅ Tag format is valid: ${TAG}"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          TAG="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          [[ "$GITHUB_REF" == "refs/tags/$TAG" ]]
+          COMMIT="$(git rev-parse HEAD)"
+          [[ "$COMMIT" == "$GITHUB_SHA" ]]
+          OBJECT="$(git rev-parse "refs/tags/$TAG")"
+          bash scripts/verify-release-source.sh "$TAG" "$COMMIT" "$OBJECT"
+          {
+            echo "tag=$TAG"
+            echo "commit=$COMMIT"
+            echo "object=$OBJECT"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Verify tag format
-        run: |
-          echo "✅ Using release tag: ${{ steps.release_meta.outputs.tag }}"
+  checks:
+    name: Release commit CI
+    needs: source
+    uses: ./.github/workflows/ci.yml
+    with:
+      source_ref: ${{ needs.source.outputs.commit }}
 
-      - name: Verify we're on the exact tag commit
-        run: |
-          TAG_COMMIT="$(git rev-list -n 1 ${{ steps.release_meta.outputs.tag }})"
-          HEAD_COMMIT="$(git rev-parse HEAD)"
-          echo "Current commit: ${HEAD_COMMIT}"
-          echo "Tag commit: ${TAG_COMMIT}"
-          if [[ "${HEAD_COMMIT}" != "${TAG_COMMIT}" ]]; then
-            echo "❌ Not on tag commit!"
-            exit 1
-          fi
-          echo "✅ On exact tag commit"
-
-      - name: Verify tag commit is on main branch
-        run: |
-          TAG_COMMIT="$(git rev-list -n 1 ${{ steps.release_meta.outputs.tag }})"
-          git fetch --no-tags origin main
-          if ! git merge-base --is-ancestor "${TAG_COMMIT}" origin/main; then
-            echo "❌ Tag commit is not on origin/main"
-            echo "    Only tags from main branch are releaseable."
-            exit 1
-          fi
-          echo "✅ Tag commit is on origin/main"
-
-      - name: Derive package version
-        id: version
-        run: |
-          echo "value=${{ steps.release_meta.outputs.tag }}" | sed 's/^value=v/value=/' >> "$GITHUB_OUTPUT"
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
+  distributions:
+    name: Verify built distributions
+    needs: [source, checks]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
-
-      - name: Install build dependencies
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+      - name: Verify metadata and isolated installs
+        env:
+          RELEASE_TAG: ${{ needs.source.outputs.tag }}
         run: |
-          python -m pip install --upgrade pip
-          pip install build twine
-
-      - name: Build package
-        run: |
-          echo "🔨 Building Python package..."
-          export SETUPTOOLS_SCM_PRETEND_VERSION="${{ steps.version.outputs.value }}"
-          python -m build
-
-          echo "📦 Package contents:"
-          ls -la dist/
-
-          echo "🔍 Verifying built version matches tag..."
-          EXPECTED_VERSION="${{ steps.version.outputs.value }}"
-          if ! ls dist/*"${EXPECTED_VERSION}"* >/dev/null 2>&1; then
-            echo "❌ Built artifacts do not contain expected version: ${EXPECTED_VERSION}"
-            exit 1
-          fi
-          if ls dist/*dev* >/dev/null 2>&1; then
-            echo "❌ Refusing to publish dev artifacts from tag release."
-            ls -la dist/
-            exit 1
-          fi
-
-          echo "✅ Checking package integrity..."
+          set -euo pipefail
+          python -m pip install packaging twine
+          python scripts/release.py check "$RELEASE_TAG"
           python -m twine check dist/*
-
-      - name: Upload release assets
-        uses: actions/upload-artifact@v7
-        with:
-          name: release-assets-${{ steps.release_meta.outputs.tag }}
-          path: |
-            dist
-
-  github_release:
-    name: Publish GitHub Release From Draft
-    runs-on: ubuntu-latest
-    needs: build
-    permissions:
-      contents: write
-      discussions: write
-      pull-requests: write
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Download release assets
-        uses: actions/download-artifact@v8
-        with:
-          name: release-assets-${{ needs.build.outputs.release_tag }}
-          path: release-assets
-
-      - name: Normalize artifact layout
-        run: |
-          set -euo pipefail
-          mkdir -p release-assets/dist
-          shopt -s nullglob
-          top_level=(release-assets/*.whl release-assets/*.tar.gz)
-          if [ ${#top_level[@]} -gt 0 ]; then
-            mv "${top_level[@]}" release-assets/dist/
-          fi
-          if ! compgen -G "release-assets/dist/*" > /dev/null; then
-            echo "❌ No release artifacts found after download."
-            echo "Downloaded tree:"
-            find release-assets -maxdepth 3 -type f | sort || true
-            exit 1
-          fi
-
-      - name: Publish release from Release Drafter
-        id: release_drafter
-        uses: release-drafter/release-drafter@v7
-        with:
-          publish: true
-          tag: ${{ needs.build.outputs.release_tag }}
-          version: ${{ needs.build.outputs.package_version }}
-          name: "🚀 DexScraper ${{ needs.build.outputs.release_tag }}"
-          prerelease: ${{ contains(needs.build.outputs.release_tag, 'beta') || contains(needs.build.outputs.release_tag, 'alpha') || contains(needs.build.outputs.release_tag, 'rc') }}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Prepare release notes
-        env:
-          DRAFTER_BODY: ${{ steps.release_drafter.outputs.body }}
-          REPO_URL: https://github.com/${{ github.repository }}
-        run: |
-          set -euo pipefail
-          NOTES_FILE="release-assets/release-notes.md"
-          mkdir -p release-assets
-          if [ -n "${DRAFTER_BODY}" ] && ! printf '%s' "${DRAFTER_BODY}" | grep -qi '^.*No changes.*$'; then
-            printf '%s\n' "${DRAFTER_BODY}" > "${NOTES_FILE}"
-          else
-            bash scripts/generate-release-notes.sh "${{ needs.build.outputs.release_tag }}" "${NOTES_FILE}"
-          fi
-
-      - name: Update release notes from prepared file
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release edit "${{ needs.build.outputs.release_tag }}" --notes-file release-assets/release-notes.md
-
-      - name: Upload release assets
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          gh release upload "${{ needs.build.outputs.release_tag }}" release-assets/dist/* --clobber
+          for artifact in dist/*; do
+            python -m venv "$RUNNER_TEMP/installed"
+            "$RUNNER_TEMP/installed/bin/python" -m pip install "$artifact"
+            (cd "$RUNNER_TEMP" && installed/bin/dexscraper --help)
+            rm -rf "$RUNNER_TEMP/installed"
+          done
 
   pypi_publish:
-    name: Publish To PyPI
+    name: Publish to PyPI
+    needs: [source, distributions]
     runs-on: ubuntu-latest
-    needs: [build, github_release]
     environment: release
     permissions:
+      contents: read
       id-token: write
-
     steps:
-      - name: Download release assets
-        uses: actions/download-artifact@v8
+      - uses: actions/checkout@v7
         with:
-          name: release-assets-${{ needs.build.outputs.release_tag }}
-          path: release-assets
-
-      - name: Normalize artifact layout
+          ref: ${{ needs.source.outputs.commit }}
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+      - name: Recheck source before publication
+        env:
+          RELEASE_TAG: ${{ needs.source.outputs.tag }}
+          RELEASE_COMMIT: ${{ needs.source.outputs.commit }}
+          RELEASE_OBJECT: ${{ needs.source.outputs.object }}
+        run: bash scripts/verify-release-source.sh "$RELEASE_TAG" "$RELEASE_COMMIT" "$RELEASE_OBJECT"
+      - name: Reconcile existing PyPI files
+        id: files
+        env:
+          RELEASE_TAG: ${{ needs.source.outputs.tag }}
         run: |
-          set -euo pipefail
-          mkdir -p release-assets/dist
-          shopt -s nullglob
-          top_level=(release-assets/*.whl release-assets/*.tar.gz)
-          if [ ${#top_level[@]} -gt 0 ]; then
-            mv "${top_level[@]}" release-assets/dist/
-          fi
-          if ! compgen -G "release-assets/dist/*" > /dev/null; then
-            echo "❌ No release artifacts found after download."
-            echo "Downloaded tree:"
-            find release-assets -maxdepth 3 -type f | sort || true
-            exit 1
-          fi
-
-      - name: Deploy to PyPI
+          python -m pip install packaging
+          python scripts/release.py pypi-prepare "$RELEASE_TAG"
+      - name: Publish missing distributions using Trusted Publishing
+        if: steps.files.outputs.pending == 'true'
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          packages-dir: release-assets/dist
-          verbose: true
+          packages-dir: pending-dist
           print-hash: true
+      - name: Verify exact non-yanked PyPI files
+        env:
+          RELEASE_TAG: ${{ needs.source.outputs.tag }}
+        run: python scripts/release.py pypi-verify "$RELEASE_TAG"
 
-      - name: Post-release verification
+  github_release:
+    name: Promote GitHub release
+    needs: [source, pypi_publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+      - name: Recheck source before GitHub promotion
+        env:
+          RELEASE_TAG: ${{ needs.source.outputs.tag }}
+          RELEASE_COMMIT: ${{ needs.source.outputs.commit }}
+          RELEASE_OBJECT: ${{ needs.source.outputs.object }}
+        run: bash scripts/verify-release-source.sh "$RELEASE_TAG" "$RELEASE_COMMIT" "$RELEASE_OBJECT"
+      - name: Prepare release notes from the tagged changelog
+        env:
+          RELEASE_TAG: ${{ needs.source.outputs.tag }}
         run: |
-          echo "🎉 Release ${{ needs.build.outputs.release_tag }} completed successfully!"
-          echo "📦 PyPI: https://pypi.org/project/dexscraper/${{ needs.build.outputs.package_version }}/"
-          echo "🚀 GitHub: https://github.com/vincentkoc/dexscraper/releases/tag/${{ needs.build.outputs.release_tag }}"
-          echo "💡 Install with: pip install dexscraper==${{ needs.build.outputs.package_version }}"
+          python -m pip install packaging
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from packaging.version import Version
+          version = str(Version(os.environ['RELEASE_TAG'][1:]))
+          changelog = Path('CHANGELOG.md').read_text()
+          heading = f'## [{version}]'
+          if heading not in changelog:
+              raise SystemExit(f'Missing changelog for {version}')
+          notes = changelog.split(heading, 1)[1].split('\n## ', 1)[0]
+          notes = notes.split('\n', 1)[1].strip()
+          Path('release-notes.md').write_text(notes + '\n')
+          PY
+      - name: Verify PyPI and publish identical GitHub assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.source.outputs.tag }}
+          RELEASE_COMMIT: ${{ needs.source.outputs.commit }}
+        run: python scripts/release.py github "$RELEASE_TAG" --commit "$RELEASE_COMMIT"

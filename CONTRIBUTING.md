@@ -6,7 +6,7 @@ We welcome contributions! This guide will help you get started with developing a
 
 ### Prerequisites
 
-- Python 3.7+
+- Python 3.11+
 - Git
 
 ### Quick Start
@@ -239,29 +239,38 @@ For security vulnerabilities, please email directly instead of creating a public
 
 ### Creating Releases
 
-1. **Prepare Release**
-   ```bash
-   # Ensure main branch is clean
-   git checkout main
-   git pull origin main
+Merge the release notes and required checks to `main` first. Releases use an
+annotated, signed `vX.Y.Z` tag on that reviewed commit; setuptools-scm derives
+the package version directly from the tag.
 
-   # Run full test suite
-   pytest tests/ -v
+```bash
+git tag -s v2.0.0 <reviewed-main-commit> -m "Release v2.0.0"
+git push origin refs/tags/v2.0.0
+```
 
-   # Check package build
-   python -m build
-   python -m twine check dist/*
-   ```
+The tag push starts `.github/workflows/release.yml`. It verifies the immutable
+annotated tag object, exact source commit and current `main` ancestry, then runs
+the same offline CI gates (Python 3.11–3.14 tests with 65% coverage, Ruff,
+mypy, security checks and distribution build). Wheel and source metadata must
+match the package name, tag version and `Requires-Python`; both distributions
+receive an isolated installation and CLI `--help` check.
 
-2. **Tag Release**
-   ```bash
-   git tag v1.0.0
-   git push origin v1.0.0
-   ```
+The workflow publishes through the existing PyPI Trusted Publisher for this
+repository, `release.yml`, and the `release` environment. Only after PyPI exposes
+the exact, non-yanked artifact hashes does it upload those same bytes to a
+GitHub draft and publish the release. Repository Actions must remain enabled.
+Creating a GitHub release manually does not trigger PyPI publication.
 
-3. **GitHub Release**
-   - Create release on GitHub
-   - This triggers automatic PyPI deployment via GitHub Actions
+For a transient failure, rerun **failed jobs** from the original run so its built
+artifacts are reused. Already-published identical files are accepted; a partial
+PyPI upload sends only missing files. Different hashes, yanked files, a moved tag
+or unexpected assets stop the workflow. Never delete or retag a published
+version to work around those checks, and never use `--clobber`.
+
+A manual retry is also available with `gh workflow run release.yml --ref v2.0.0
+-f tag_name=v2.0.0` (on one line). It must execute from the same tag; rebuilding
+may produce different bytes, in which case publication stops for investigation.
+No API-token fallback is configured.
 
 ## 🎨 UI/UX Guidelines
 
