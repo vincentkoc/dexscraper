@@ -193,6 +193,8 @@ def github_release(
         "--method",
         "PATCH",
         release_path,
+        "-f",
+        f"tag_name={tag}",
         "-F",
         "body=@release-notes.md",
         "-F",
@@ -200,15 +202,28 @@ def github_release(
     )
     draft = json.loads(gh("api", release_path))
     if (
-        not draft["draft"]
+        draft.get("id") != release["id"]
+        or draft.get("tag_name") != tag
+        or not draft["draft"]
         or draft["body"].strip() != notes
         or draft["prerelease"] != prerelease
     ):
         raise ValueError("Prepared GitHub draft notes or prerelease state differ")
-    gh("api", "--method", "PATCH", release_path, "-F", "draft=false")
+    gh(
+        "api",
+        "--method",
+        "PATCH",
+        release_path,
+        "-f",
+        f"tag_name={tag}",
+        "-F",
+        "draft=false",
+    )
     published = json.loads(gh("api", release_path))
     if (
-        published["draft"]
+        published.get("id") != release["id"]
+        or published.get("tag_name") != tag
+        or published["draft"]
         or published["body"].strip() != notes
         or published["prerelease"] != prerelease
     ):

@@ -168,6 +168,7 @@ def github_service(monkeypatch, tmp_path):
             return json.dumps(state["release"]["assets"][-1])
         if args[:3] == ("api", "--method", "PATCH"):
             assert args[3] == "repos/example/project/releases/7"
+            assert "tag_name=v2.0.0" in args
             state["mutations"].append(args)
             if "draft=false" in args:
                 state["release"]["draft"] = False
@@ -215,6 +216,8 @@ def test_github_created_draft_uses_response_even_if_listing_lags(
         "--method",
         "PATCH",
         "repos/example/project/releases/7",
+        "-f",
+        "tag_name=v2.0.0",
         "-F",
         "draft=false",
     )
